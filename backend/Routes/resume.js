@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const jwt = require('jsonwebtoken');
 const User = require('../Model/User');
 const Resume = require('../Model/Resume');
 const Otp = require('../Model/Otp');
@@ -71,21 +72,33 @@ async function storeResumePdf(pdfBuffer, filenameBase) {
 }
 
 // 1ï¸âƒ£ Request OTP for resume generation
+// Require authenticated user for resume OTP, billing, and history routes
+async function requireResumeAuth(req, res, next) {
+  const authHeader = req.headers['authorization'] || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!token) {
+    return res.status(401).json({ error: 'Authentication required. Please sign in to continue.' });
+  }
+
+  try {
+    const payload = jwt.verify(token, process.env.JWT_SECRET || 'dev-secret');
+    const user = await User.findById(payload.id).select('_id email name');
+    if (!user || !user.email) {
+      return res.status(401).json({ error: 'Authenticated user account not found. Please sign in again.' });
+    }
+    req.user = user;
+    next();
+  } catch (err) {
+    return res.status(401).json({ error: 'Invalid or expired session. Please sign in again.' });
+  }
+}
+
 function isValidEmail(email) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
-function resolveRecipientEmail(req, fallbackEmail = '') {
-  return String(
-    fallbackEmail ||
-      req.body?.email ||
-      req.body?.personalDetails?.email ||
-      req.body?.resumeData?.personalDetails?.email ||
-      req.user?.email ||
-      ''
-  )
-    .trim()
-    .toLowerCase();
+function getAuthenticatedEmail(req) {
+  return String(req.user?.email || '').trim().toLowerCase();
 }
 
 async function hasVerifiedResumeSession(recipientEmail) {
@@ -109,13 +122,13 @@ async function hasVerifiedResumeSession(recipientEmail) {
   }
 }
 
-router.post('/request-otp', async (req, res) => {
+router.post('/request-otp', requireResumeAuth, async (req, res) => {
   try {
-    const { email, personalDetails } = req.body;
-    const recipientEmail = resolveRecipientEmail(req, email || personalDetails?.email);
+    const { personalDetails } = req.body;
+    const recipientEmail = getAuthenticatedEmail(req);
 
     if (!isValidEmail(recipientEmail)) {
-      return res.status(400).json({ error: 'Please provide a valid email address to receive the OTP.' });
+      return res.status(400).json({ error: 'Authenticated account does not have a valid registered email.' });
     }
 
     // Edge case check: validate basic required fields before allowing OTP request
@@ -125,9 +138,9 @@ router.post('/request-otp', async (req, res) => {
       }
     }
 
-    const userId = req.user?._id || '65f000000000000000000001';
+    const userId = req.user._id;
 
-    // Replace previous unverified resume OTPs for this email
+    // Replace previous unverified resume OTPs for this authenticated user
     await Otp.deleteMany({ email: recipientEmail, purpose: 'resume', verified: false }).catch(() => {});
 
     const otpDoc = await generateOtp(userId, recipientEmail, 'resume');
@@ -153,19 +166,19 @@ router.post('/request-otp', async (req, res) => {
 });
 
 // 2ï¸âƒ£ Verify OTP
-router.post('/verify-otp', async (req, res) => {
+router.post('/verify-otp', requireResumeAuth, async (req, res) => {
   try {
-    const { email, otp } = req.body;
+    const { otp } = req.body;
     if (!otp || !String(otp).trim()) {
       return res.status(400).json({ error: 'Please enter the 6-digit OTP' });
     }
 
-    const recipientEmail = resolveRecipientEmail(req, email);
+    const recipientEmail = getAuthenticatedEmail(req);
     if (!isValidEmail(recipientEmail)) {
-      return res.status(400).json({ error: 'A valid email address is required for OTP verification.' });
+      return res.status(400).json({ error: 'Authenticated account email is invalid.' });
     }
 
-    const userId = req.user?._id || '65f000000000000000000001';
+    const userId = req.user._id;
     const { ok, msg } = await verifyOtp(userId, String(otp).trim(), 'resume', recipientEmail);
 
     if (ok) {
@@ -189,12 +202,11 @@ router.post('/verify-otp', async (req, res) => {
 });
 
 // 3ï¸âƒ£ Create Razorpay order (₹50 = 5000 paise)
-router.post('/create-order', async (req, res) => {
+router.post('/create-order', requireResumeAuth, async (req, res) => {
   try {
-    const { email } = req.body;
-    const recipientEmail = resolveRecipientEmail(req, email);
+    const recipientEmail = getAuthenticatedEmail(req);
     if (!isValidEmail(recipientEmail)) {
-      return res.status(400).json({ error: 'A valid email address is required before initiating payment.' });
+      return res.status(400).json({ error: 'Authenticated account email is invalid.' });
     }
 
     // Edge case check: ensure OTP verification occurred
@@ -221,7 +233,7 @@ router.post('/create-order', async (req, res) => {
     }
 
     // Save payment intent
-    const userId = req.user?._id || '65f000000000000000000001';
+    const userId = req.user._id;
     try {
       const paymentLog = new PaymentHistory({
         user: userId,
@@ -245,7 +257,7 @@ router.post('/create-order', async (req, res) => {
 });
 
 // 4ï¸âƒ£ Confirm payment and generate ATS PDF resume
-router.post('/confirm-payment', async (req, res) => {
+router.post('/confirm-payment', requireResumeAuth, async (req, res) => {
   try {
     const { payment_id, order_id, signature, resumeData } = req.body;
 
@@ -253,9 +265,9 @@ router.post('/confirm-payment', async (req, res) => {
       return res.status(400).json({ error: 'Incomplete resume information. Full Name and basic details are required.' });
     }
 
-    const recipientEmail = resolveRecipientEmail(req, resumeData.personalDetails.email);
+    const recipientEmail = getAuthenticatedEmail(req);
     if (!isValidEmail(recipientEmail)) {
-      return res.status(400).json({ error: 'A valid email address is required.' });
+      return res.status(400).json({ error: 'Authenticated account email is invalid.' });
     }
     const sessionKey = `${recipientEmail}_resume`;
 
@@ -297,7 +309,7 @@ router.post('/confirm-payment', async (req, res) => {
     const { pdfUrl, pdfPublicId, pdfPath } = await storeResumePdf(pdfBuffer, filenameBase);
 
     // Save Resume to MongoDB
-    const userId = req.user?._id || '65f000000000000000000001';
+    const userId = req.user._id;
     let resumeRecord;
     try {
       resumeRecord = new Resume({
@@ -433,14 +445,15 @@ router.get('/download/:id', async (req, res) => {
 });
 
 // 6ï¸âƒ£ Get resume history and versions
-router.get('/history', async (req, res) => {
+router.get('/history', requireResumeAuth, async (req, res) => {
   try {
-    const rawEmail = String(req.query.email || req.user?.email || '').trim();
-    const email = rawEmail.toLowerCase();
+    const email = getAuthenticatedEmail(req);
     if (!email) return res.json([]);
     let resumes = [];
     try {
-      resumes = await Resume.find({ userEmail: { $in: [email, rawEmail] } }).sort({ version: -1 });
+      resumes = await Resume.find({
+        $or: [{ user: req.user._id }, { userEmail: email }],
+      }).sort({ version: -1 });
     } catch (e) {
       console.warn('history fetch error:', e.message);
     }
@@ -452,11 +465,17 @@ router.get('/history', async (req, res) => {
 });
 
 // 7ï¸âƒ£ Set a resume version as default
-router.put('/set-default/:id', async (req, res) => {
+router.put('/set-default/:id', requireResumeAuth, async (req, res) => {
   try {
     const { id } = req.params;
     const resume = await Resume.findById(id);
     if (!resume) return res.status(404).json({ error: 'Resume not found' });
+
+    const ownerEmail = String(resume.userEmail || '').trim().toLowerCase();
+    const authEmail = getAuthenticatedEmail(req);
+    if (ownerEmail !== authEmail && String(resume.user || '') !== String(req.user._id)) {
+      return res.status(403).json({ error: 'Not authorized to modify this resume.' });
+    }
 
     await Resume.updateMany({ userEmail: resume.userEmail }, { isDefault: false });
     resume.isDefault = true;

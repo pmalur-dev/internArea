@@ -74,6 +74,7 @@ const Navbar = () => {
       } else {
         if (envRes.data.token) localStorage.setItem("token", envRes.data.token);
         if (envRes.data.sessionId) localStorage.setItem("sessionId", envRes.data.sessionId);
+        if (typeof window !== "undefined") window.dispatchEvent(new Event("auth-state-changed"));
         toast.success(envRes.data.message || "Logged in successfully");
       }
       setMobileMenuOpen(false);
@@ -96,6 +97,7 @@ const Navbar = () => {
       });
       if (res.data.token) localStorage.setItem("token", res.data.token);
       if (res.data.sessionId) localStorage.setItem("sessionId", res.data.sessionId);
+      if (typeof window !== "undefined") window.dispatchEvent(new Event("auth-state-changed"));
       setShowChromeModal(false);
       setChromeOtpCode("");
       toast.success(res.data.message || "Verified & device marked trusted!");

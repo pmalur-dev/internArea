@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import axios from 'axios';
 import Head from 'next/head';
+import Link from 'next/link';
 import { useSelector } from 'react-redux';
 import { selectuser } from '@/Feature/Userslice';
 import { useLanguage } from '@/context/LanguageContext';
@@ -15,8 +16,8 @@ export default function ResumeBuilder() {
 
   // Personal Info Form
   const [personalDetails, setPersonalDetails] = useState({
-    fullName: user?.name || 'Pradeep Kumar',
-    email: user?.email || 'student@internarea.com',
+    fullName: user?.name || '',
+    email: user?.email || '',
     phone: '+91 98765 43210',
     location: 'Bengaluru, India',
     profilePhoto: user?.photo || '',
@@ -59,34 +60,91 @@ export default function ResumeBuilder() {
   const [isPaying, setIsPaying] = useState(false);
   const [generatedResume, setGeneratedResume] = useState<any>(null);
 
-  // History list
+  // History & Auth State
   const [historyList, setHistoryList] = useState<any[]>([]);
+  const [authToken, setAuthToken] = useState('');
+  const [authEmail, setAuthEmail] = useState('');
 
-  useEffect(() => {
-    if (user?.email) {
-      setPersonalDetails(prev => ({
-        ...prev,
-        fullName: prev.fullName || user.name || '',
-        email: user.email,
-        profilePhoto: prev.profilePhoto || user.photo || ''
-      }));
-    }
-    fetchHistory();
-  }, [user]);
+  const getAuthToken = () => {
+    if (typeof window === 'undefined') return authToken;
+    return localStorage.getItem('token') || authToken;
+  };
 
-  const fetchHistory = async () => {
+  const getAuthHeaders = () => {
+    const token = getAuthToken();
+    return token ? { Authorization: `Bearer ${token}` } : {};
+  };
+
+  const fetchHistory = async (tokenOverride?: string) => {
     try {
-      const email = user?.email || personalDetails.email;
-      const res = await axios.get(`${API}/resume/history?email=${encodeURIComponent(email)}`);
+      const token = tokenOverride ?? getAuthToken();
+      if (!token) {
+        setHistoryList([]);
+        return;
+      }
+      const res = await axios.get(`${API}/resume/history`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
       setHistoryList(res.data || []);
     } catch (e) {}
   };
 
+  useEffect(() => {
+    const syncAuth = () => {
+      if (typeof window === 'undefined') return;
+      const token = localStorage.getItem('token') || '';
+      setAuthToken(token);
+
+      let resolvedEmail = user?.email || '';
+      let resolvedName = user?.name || '';
+      let resolvedPhoto = user?.photo || '';
+
+      if (!resolvedEmail) {
+        const savedUser = localStorage.getItem('loggedInUser');
+        if (savedUser) {
+          try {
+            const parsed = JSON.parse(savedUser);
+            resolvedEmail = parsed?.email || '';
+            resolvedName = resolvedName || parsed?.name || '';
+            resolvedPhoto = resolvedPhoto || parsed?.photo || '';
+          } catch {}
+        }
+      }
+
+      setAuthEmail(resolvedEmail);
+      if (resolvedEmail || resolvedName) {
+        setPersonalDetails(prev => ({
+          ...prev,
+          fullName: prev.fullName || resolvedName || '',
+          email: resolvedEmail || prev.email,
+          profilePhoto: prev.profilePhoto || resolvedPhoto || ''
+        }));
+      }
+
+      fetchHistory(token);
+    };
+
+    syncAuth();
+    window.addEventListener('auth-state-changed', syncAuth);
+    window.addEventListener('storage', syncAuth);
+    return () => {
+      window.removeEventListener('auth-state-changed', syncAuth);
+      window.removeEventListener('storage', syncAuth);
+    };
+  }, [user]);
+
+  const activeAccountEmail = (authEmail || user?.email || '').trim().toLowerCase();
+
   const handleRequestOtp = async () => {
     setOtpError('');
     setOtpSuccess('');
-    if (!personalDetails.fullName.trim() || !personalDetails.email.trim()) {
-      setOtpError('Please enter your Full Name and Email.');
+    const token = getAuthToken();
+    if (!token || !activeAccountEmail) {
+      setOtpError('Please sign in to your InternArea account before requesting a verification OTP.');
+      return;
+    }
+    if (!personalDetails.fullName.trim()) {
+      setOtpError('Please enter your Full Name before requesting an OTP.');
       return;
     }
     setIsSendingOtp(true);
@@ -94,16 +152,21 @@ export default function ResumeBuilder() {
       const res = await axios.post(
         `${API}/resume/request-otp`,
         {
-          email: personalDetails.email,
-          personalDetails
+          personalDetails: {
+            ...personalDetails,
+            email: activeAccountEmail,
+          }
         },
-        { timeout: 20000 }
+        {
+          headers: getAuthHeaders(),
+          timeout: 20000
+        }
       );
       setOtpSent(true);
-      setOtpSuccess(res.data.message || 'OTP sent to your email.');
+      setOtpSuccess(res.data.message || `OTP sent to ${activeAccountEmail}.`);
     } catch (err: any) {
       setOtpSent(false);
-      setOtpError(err.response?.data?.error || 'Failed to send OTP. Please try again.');
+      setOtpError(err.response?.data?.error || err.message || 'Failed to send OTP. Please try again.');
     } finally {
       setIsSendingOtp(false);
     }
@@ -112,6 +175,11 @@ export default function ResumeBuilder() {
   const handleVerifyOtp = async () => {
     setOtpError('');
     setOtpSuccess('');
+    const token = getAuthToken();
+    if (!token || !activeAccountEmail) {
+      setOtpError('Please sign in again before verifying your OTP.');
+      return;
+    }
     if (!otp.trim()) {
       setOtpError('Please enter the 6-digit OTP.');
       return;
@@ -121,10 +189,12 @@ export default function ResumeBuilder() {
       const res = await axios.post(
         `${API}/resume/verify-otp`,
         {
-          email: personalDetails.email,
           otp: otp.trim()
         },
-        { timeout: 15000 }
+        {
+          headers: getAuthHeaders(),
+          timeout: 15000
+        }
       );
       if (res.data.verified) {
         setOtpVerified(true);
@@ -161,9 +231,11 @@ export default function ResumeBuilder() {
 
     try {
       setIsPaying(true);
-      const { data: orderData } = await axios.post(`${API}/resume/create-order`, {
-        email: personalDetails.email
-      });
+      const { data: orderData } = await axios.post(
+        `${API}/resume/create-order`,
+        {},
+        { headers: getAuthHeaders() }
+      );
 
       const options = {
         key: process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID || '',
@@ -174,12 +246,16 @@ export default function ResumeBuilder() {
         order_id: orderData.orderId,
         handler: async function (response: any) {
           try {
-            const { data: result } = await axios.post(`${API}/resume/confirm-payment`, {
-              payment_id: response.razorpay_payment_id || `pay_${Date.now()}`,
-              order_id: response.razorpay_order_id || orderData.orderId,
-              signature: response.razorpay_signature || 'sig',
-              resumeData: getPayload()
-            });
+            const { data: result } = await axios.post(
+              `${API}/resume/confirm-payment`,
+              {
+                payment_id: response.razorpay_payment_id || `pay_${Date.now()}`,
+                order_id: response.razorpay_order_id || orderData.orderId,
+                signature: response.razorpay_signature || 'sig',
+                resumeData: getPayload()
+              },
+              { headers: getAuthHeaders() }
+            );
             setGeneratedResume(result);
             fetchHistory();
             alert('Resume generated successfully!');
@@ -189,7 +265,7 @@ export default function ResumeBuilder() {
         },
         prefill: {
           name: personalDetails.fullName,
-          email: personalDetails.email,
+          email: activeAccountEmail || personalDetails.email,
           contact: personalDetails.phone
         }
       };
@@ -199,12 +275,16 @@ export default function ResumeBuilder() {
         // @ts-ignore
         new (window as any).Razorpay(options).open();
       } else {
-        const { data: result } = await axios.post(`${API}/resume/confirm-payment`, {
-          payment_id: `pay_test_${Date.now()}`,
-          order_id: orderData.orderId,
-          signature: 'test_sig',
-          resumeData: getPayload()
-        });
+        const { data: result } = await axios.post(
+          `${API}/resume/confirm-payment`,
+          {
+            payment_id: `pay_test_${Date.now()}`,
+            order_id: orderData.orderId,
+            signature: 'test_sig',
+            resumeData: getPayload()
+          },
+          { headers: getAuthHeaders() }
+        );
         setGeneratedResume(result);
         fetchHistory();
         alert('Resume generated successfully (Test Mode)!');
@@ -218,7 +298,7 @@ export default function ResumeBuilder() {
 
   const handleSetDefault = async (id: string) => {
     try {
-      await axios.put(`${API}/resume/set-default/${id}`);
+      await axios.put(`${API}/resume/set-default/${id}`, {}, { headers: getAuthHeaders() });
       alert('Resume set as default.');
       fetchHistory();
     } catch (e) {
@@ -667,15 +747,30 @@ export default function ResumeBuilder() {
                 <h2 className="text-base font-bold text-gray-900">{t('step1Otp')}</h2>
                 {otpVerified && <span className="text-xs font-bold text-green-700 bg-green-50 px-2 py-0.5 rounded border border-green-200">✓ {t('otpVerifiedSuccess')}</span>}
               </div>
-              <p className="text-xs text-gray-600 mb-3">
-                A 6-digit OTP will be sent to your registered email ({personalDetails.email}) for identity verification.
-              </p>
+              {authToken && activeAccountEmail ? (
+                <p className="text-xs text-gray-600 mb-3">
+                  A 6-digit OTP will be sent to your registered account email (<strong>{activeAccountEmail}</strong>) for identity verification.
+                </p>
+              ) : (
+                <div className="mb-3 p-2.5 rounded border border-amber-200 bg-amber-50 text-xs text-amber-800 flex flex-wrap items-center justify-between gap-2">
+                  <span>Please sign in to your InternArea account to send the OTP to your registered email.</span>
+                  <Link href="/login" className="px-2.5 py-1 bg-blue-600 text-white font-semibold rounded hover:bg-blue-700">
+                    Sign In
+                  </Link>
+                </div>
+              )}
 
               <div className="flex items-center gap-2">
                 <button
-                  disabled={isSendingOtp || otpVerified}
+                  disabled={isSendingOtp || otpVerified || !authToken || !activeAccountEmail}
                   onClick={handleRequestOtp}
-                  className={`text-xs font-semibold px-4 py-2 rounded transition ${otpVerified ? 'bg-gray-100 text-gray-400' : isSendingOtp ? 'bg-blue-400 text-white cursor-wait' : 'bg-blue-600 text-white hover:bg-blue-700'}`}
+                  className={`text-xs font-semibold px-4 py-2 rounded transition ${
+                    otpVerified || !authToken || !activeAccountEmail
+                      ? 'bg-gray-100 text-gray-400 cursor-not-allowed'
+                      : isSendingOtp
+                        ? 'bg-blue-400 text-white cursor-wait'
+                        : 'bg-blue-600 text-white hover:bg-blue-700'
+                  }`}
                 >
                   {isSendingOtp ? 'Sending...' : otpSent ? 'Resend OTP' : t('sendOtp')}
                 </button>

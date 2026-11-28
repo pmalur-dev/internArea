@@ -45,7 +45,7 @@ const sendEmail = async ({ to, subject, text, html }) => {
 
     if (requestedRecipient !== allowedTestEmail) {
       const err = new Error(
-        `Testing mode active: OTP emails can only be sent to the verified test email (${allowedTestEmail}).`
+        `Testing mode active: Your logged-in account (${requestedRecipient}) does not match the verified test email (${allowedTestEmail}). Sign in with ${allowedTestEmail} for testing, or set RESEND_TEST_MODE=false with a verified domain.`
       );
       err.statusCode = 400;
       throw err;
