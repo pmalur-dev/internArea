@@ -3,20 +3,50 @@ const axios = require('axios');
 const RESEND_API_URL = 'https://api.resend.com/emails';
 
 /**
- * Resolve actual email delivery target.
- * In non-production environments only, RESEND_TEST_EMAIL can route testing emails
- * to the developer's verified Resend sandbox address without hardcoding any email.
+ * Determine whether Resend testing mode is enabled.
+ * - RESEND_MODE=testing -> always testing mode (uses RESEND_TEST_EMAIL, allows onboarding@resend.dev)
+ * - RESEND_MODE=production -> always strict production mode
+ * - Unset RESEND_MODE -> testing mode only outside production when RESEND_TEST_EMAIL is set
  */
-function resolveDeliveryTarget(requestedRecipient) {
-  const isProduction = process.env.NODE_ENV === 'production';
-  const devOverride =
-    !isProduction && process.env.RESEND_TEST_EMAIL
-      ? process.env.RESEND_TEST_EMAIL.trim().toLowerCase()
-      : '';
+function getResendConfig() {
+  const explicitMode = (process.env.RESEND_MODE || '').trim().toLowerCase();
+  const isNodeProduction = process.env.NODE_ENV === 'production';
+
+  let mode = 'production';
+  if (explicitMode === 'testing') {
+    mode = 'testing';
+  } else if (explicitMode === 'production') {
+    mode = 'production';
+  } else if (!isNodeProduction && process.env.RESEND_TEST_EMAIL) {
+    mode = 'testing';
+  }
+
+  const from = (process.env.RESEND_FROM_EMAIL || '').trim() || 'onboarding@resend.dev';
+  const testRecipient = (process.env.RESEND_TEST_EMAIL || '').trim().toLowerCase();
+
+  return { mode, from, testRecipient };
+}
+
+/**
+ * Resolve delivery target according to active mode.
+ * Production mode never uses RESEND_TEST_EMAIL and always sends to requestedRecipient.
+ */
+function resolveDeliveryTarget(requestedRecipient, config) {
+  if (config.mode === 'testing') {
+    if (!config.testRecipient) {
+      throw new Error(
+        'Resend testing mode requires RESEND_TEST_EMAIL to be set to your verified Resend account email.'
+      );
+    }
+    return {
+      deliveredTo: config.testRecipient,
+      redirectedForDev: config.testRecipient !== requestedRecipient,
+    };
+  }
 
   return {
-    deliveredTo: devOverride || requestedRecipient,
-    redirectedForDev: Boolean(devOverride && devOverride !== requestedRecipient),
+    deliveredTo: requestedRecipient,
+    redirectedForDev: false,
   };
 }
 
@@ -35,23 +65,21 @@ const sendEmail = async ({ to, subject, text, html }) => {
     throw new Error('Recipient email address is required.');
   }
 
-  const isProduction = process.env.NODE_ENV === 'production';
-  const configuredFrom = (process.env.RESEND_FROM_EMAIL || '').trim();
-  const from = configuredFrom || 'InternArea <onboarding@resend.dev>';
+  const config = getResendConfig();
 
-  if (isProduction && /onboarding@resend\.dev/i.test(from)) {
+  if (config.mode === 'production' && /onboarding@resend\.dev/i.test(config.from)) {
     throw new Error(
-      'Production email sender requires a verified Resend domain in RESEND_FROM_EMAIL (cannot use onboarding@resend.dev for external users).'
+      'Production email sender requires a verified custom domain in RESEND_FROM_EMAIL (cannot send external emails from onboarding@resend.dev).'
     );
   }
 
-  const { deliveredTo, redirectedForDev } = resolveDeliveryTarget(requestedRecipient);
+  const { deliveredTo, redirectedForDev } = resolveDeliveryTarget(requestedRecipient, config);
 
   try {
     const response = await axios.post(
       RESEND_API_URL,
       {
-        from,
+        from: config.from,
         to: [deliveredTo],
         subject,
         text,
@@ -68,6 +96,7 @@ const sendEmail = async ({ to, subject, text, html }) => {
 
     return {
       ...response.data,
+      mode: config.mode,
       deliveredTo,
       redirectedForDev,
     };
@@ -80,7 +109,7 @@ const sendEmail = async ({ to, subject, text, html }) => {
 
     if (/only send testing emails to your own email/i.test(apiMessage)) {
       throw new Error(
-        'Resend test sender restriction: Verify a custom sender domain at resend.com/domains and set RESEND_FROM_EMAIL, or set RESEND_TEST_EMAIL in development mode.'
+        'Resend sandbox limit: Set RESEND_MODE=testing with your verified RESEND_TEST_EMAIL for testing, or verify a custom domain at resend.com/domains for production.'
       );
     }
 
@@ -110,4 +139,4 @@ const sendOtp = async (to, otp) => {
   });
 };
 
-module.exports = { sendOtp, sendEmail };
+module.exports = { sendOtp, sendEmail, getResendConfig };

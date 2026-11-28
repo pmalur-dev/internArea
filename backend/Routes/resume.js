@@ -144,7 +144,7 @@ router.post('/request-otp', async (req, res) => {
     }
 
     const message = mailResult?.redirectedForDev
-      ? `OTP sent to development test inbox (${mailResult.deliveredTo}) for ${recipientEmail}. Please check your email.`
+      ? `OTP sent to verified test inbox (${mailResult.deliveredTo}) for ${recipientEmail}. Please check your email.`
       : `OTP sent to ${recipientEmail}. Please check your email.`;
 
     return res.json({
