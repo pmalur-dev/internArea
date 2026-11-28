@@ -54,6 +54,8 @@ const ResumeSchema = new Schema({
   themeColor: { type: String, default: '#2563EB' },
   fontFamily: { type: String, default: 'Helvetica' },
   pdfPath: { type: String },
+  pdfUrl: { type: String },
+  pdfPublicId: { type: String },
   version: { type: Number, default: 1 },
   isDefault: { type: Boolean, default: false },
   paymentId: { type: String },

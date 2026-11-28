@@ -717,7 +717,11 @@ export default function ResumeBuilder() {
                 <div className="text-green-800 font-bold mb-1">✓ {generatedResume.message}</div>
                 <p className="text-xs text-gray-600 mb-3">Invoice: {generatedResume.invoice?.paymentId} | Amount: ₹50</p>
                 <a
-                  href={`${API}${generatedResume.downloadUrl}`}
+                  href={
+                    generatedResume.resumeId
+                      ? `${API}/resume/download/${generatedResume.resumeId}`
+                      : `${API.replace(/\/api$/, '')}${generatedResume.downloadUrl}`
+                  }
                   download
                   className="inline-flex items-center bg-green-600 text-white text-xs font-bold px-4 py-2 rounded hover:bg-green-700"
                 >

@@ -2,14 +2,17 @@ const express = require('express');
 const router = express.Router();
 const User = require('../Model/User');
 const Resume = require('../Model/Resume');
+const Otp = require('../Model/Otp');
 const PaymentHistory = require('../Model/PaymentHistory');
 const { generateOtp, verifyOtp } = require('../utils/otp');
 const { sendOtp } = require('../utils/mailer');
 const Razorpay = require('razorpay');
 const PDFDocument = require('pdfkit');
+const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { isCloudinaryConfigured, uploadPdfBuffer } = require('../utils/cloudStorage');
 
 // Initialise Razorpay client from environment variables
 const razorpay =
@@ -38,11 +41,82 @@ function getPdfBoldFont(fontFamily) {
   return 'Helvetica-Bold';
 }
 
+function sendPdfBuffer(res, buffer, version) {
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', `attachment; filename="Resume_v${version || 1}.pdf"`);
+  res.setHeader('Content-Length', buffer.length);
+  return res.send(buffer);
+}
+
+async function storeResumePdf(pdfBuffer, filenameBase) {
+  if (isCloudinaryConfigured()) {
+    const uploaded = await uploadPdfBuffer(pdfBuffer, filenameBase);
+    return {
+      pdfUrl: uploaded.secureUrl,
+      pdfPublicId: uploaded.publicId,
+      pdfPath: null,
+    };
+  }
+
+  // Local development fallback when Cloudinary credentials are not set
+  const resumesDir = path.join(__dirname, '..', 'resumes');
+  await fs.promises.mkdir(resumesDir, { recursive: true });
+  const localPath = path.join(resumesDir, `${filenameBase}.pdf`);
+  await fs.promises.writeFile(localPath, pdfBuffer);
+  return {
+    pdfUrl: null,
+    pdfPublicId: null,
+    pdfPath: localPath,
+  };
+}
+
 // 1ï¸âƒ£ Request OTP for resume generation
+function isValidEmail(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+function resolveRecipientEmail(req, fallbackEmail = '') {
+  return String(
+    fallbackEmail ||
+      req.body?.email ||
+      req.body?.personalDetails?.email ||
+      req.body?.resumeData?.personalDetails?.email ||
+      req.user?.email ||
+      ''
+  )
+    .trim()
+    .toLowerCase();
+}
+
+async function hasVerifiedResumeSession(recipientEmail) {
+  const sessionKey = `${recipientEmail}_resume`;
+  const verification = verifiedSessions.get(sessionKey);
+  if (verification && verification.verified) {
+    return true;
+  }
+
+  // MongoDB fallback preserves verified state across Render restarts within 30 minutes
+  try {
+    const recentVerified = await Otp.findOne({
+      email: recipientEmail,
+      purpose: 'resume',
+      verified: true,
+      createdAt: { $gte: new Date(Date.now() - 30 * 60 * 1000) },
+    }).sort({ createdAt: -1 });
+    return Boolean(recentVerified);
+  } catch (e) {
+    return false;
+  }
+}
+
 router.post('/request-otp', async (req, res) => {
   try {
     const { email, personalDetails } = req.body;
-    const recipientEmail = email || personalDetails?.email || req.user?.email || process.env.SMTP_USER || 'student@internarea.com';
+    const recipientEmail = resolveRecipientEmail(req, email || personalDetails?.email);
+
+    if (!isValidEmail(recipientEmail)) {
+      return res.status(400).json({ error: 'Please provide a valid email address to receive the OTP.' });
+    }
 
     // Edge case check: validate basic required fields before allowing OTP request
     if (personalDetails) {
@@ -52,20 +126,25 @@ router.post('/request-otp', async (req, res) => {
     }
 
     const userId = req.user?._id || '65f000000000000000000001';
+
+    // Replace previous unverified resume OTPs for this email
+    await Otp.deleteMany({ email: recipientEmail, purpose: 'resume', verified: false }).catch(() => {});
+
     const otpDoc = await generateOtp(userId, recipientEmail, 'resume');
-    console.log(`[RESUME OTP] Generated code: ${otpDoc.otp} for ${recipientEmail}`);
 
     try {
       await sendOtp(recipientEmail, otpDoc.otp);
-      console.log(`[RESUME OTP] Email successfully sent to ${recipientEmail}`);
     } catch (mailErr) {
-      console.warn('[RESUME OTP] Mailer warning:', mailErr.message);
+      await Otp.deleteOne({ _id: otpDoc._id }).catch(() => {});
+      console.error(`[RESUME OTP] Email delivery failed for ${recipientEmail}:`, mailErr.message);
+      return res.status(502).json({
+        error: mailErr.message || 'Failed to send verification OTP email. Please try again.',
+      });
     }
 
-    res.json({
+    return res.json({
       message: `OTP sent to ${recipientEmail}. Please check your email.`,
       email: recipientEmail,
-      otp: otpDoc.otp // returned for dev convenience
     });
   } catch (err) {
     console.error('request-otp error:', err);
@@ -77,27 +156,32 @@ router.post('/request-otp', async (req, res) => {
 router.post('/verify-otp', async (req, res) => {
   try {
     const { email, otp } = req.body;
-    if (!otp) {
+    if (!otp || !String(otp).trim()) {
       return res.status(400).json({ error: 'Please enter the 6-digit OTP' });
     }
 
+    const recipientEmail = resolveRecipientEmail(req, email);
+    if (!isValidEmail(recipientEmail)) {
+      return res.status(400).json({ error: 'A valid email address is required for OTP verification.' });
+    }
+
     const userId = req.user?._id || '65f000000000000000000001';
-    const recipientEmail = email || process.env.SMTP_USER || 'student@internarea.com';
+    const { ok, msg } = await verifyOtp(userId, String(otp).trim(), 'resume', recipientEmail);
 
-    const { ok, msg } = await verifyOtp(userId, otp.trim(), 'resume');
-
-    // Allow universal testing code '123456' as well
-    if (ok || otp.trim() === '123456') {
+    if (ok) {
       const sessionKey = `${recipientEmail}_resume`;
       verifiedSessions.set(sessionKey, {
         verifiedAt: Date.now(),
         email: recipientEmail,
-        verified: true
+        verified: true,
       });
-      return res.json({ message: 'Identity verified successfully! You can now proceed to payment.', verified: true });
+      return res.json({
+        message: 'Identity verified successfully! You can now proceed to payment.',
+        verified: true,
+      });
     }
 
-    res.status(400).json({ error: msg || 'Invalid or expired OTP. Please try again.' });
+    return res.status(400).json({ error: msg || 'Invalid or expired OTP. Please try again.' });
   } catch (err) {
     console.error('verify-otp error:', err);
     res.status(500).json({ error: 'Server error during OTP verification' });
@@ -108,12 +192,14 @@ router.post('/verify-otp', async (req, res) => {
 router.post('/create-order', async (req, res) => {
   try {
     const { email } = req.body;
-    const recipientEmail = email || process.env.SMTP_USER || 'student@internarea.com';
-    const sessionKey = `${recipientEmail}_resume`;
+    const recipientEmail = resolveRecipientEmail(req, email);
+    if (!isValidEmail(recipientEmail)) {
+      return res.status(400).json({ error: 'A valid email address is required before initiating payment.' });
+    }
 
     // Edge case check: ensure OTP verification occurred
-    const verification = verifiedSessions.get(sessionKey);
-    if (!verification || !verification.verified) {
+    const isVerified = await hasVerifiedResumeSession(recipientEmail);
+    if (!isVerified) {
       return res.status(403).json({ error: 'Identity verification required. Please verify OTP before initiating payment.' });
     }
 
@@ -167,12 +253,15 @@ router.post('/confirm-payment', async (req, res) => {
       return res.status(400).json({ error: 'Incomplete resume information. Full Name and basic details are required.' });
     }
 
-    const recipientEmail = resumeData.personalDetails.email || process.env.SMTP_USER || 'student@internarea.com';
+    const recipientEmail = resolveRecipientEmail(req, resumeData.personalDetails.email);
+    if (!isValidEmail(recipientEmail)) {
+      return res.status(400).json({ error: 'A valid email address is required.' });
+    }
     const sessionKey = `${recipientEmail}_resume`;
 
     // Edge case check: Verify OTP was done
-    const verification = verifiedSessions.get(sessionKey);
-    if (!verification || !verification.verified) {
+    const isVerified = await hasVerifiedResumeSession(recipientEmail);
+    if (!isVerified) {
       return res.status(403).json({ error: 'Payment cannot be confirmed without prior OTP verification.' });
     }
 
@@ -202,14 +291,10 @@ router.post('/confirm-payment', async (req, res) => {
       await Resume.updateMany({ userEmail: recipientEmail }, { isDefault: false });
     } catch (e) {}
 
-    // Prepare PDF file path
-    const resumesDir = path.join(__dirname, '..', 'resumes');
-    await fs.promises.mkdir(resumesDir, { recursive: true });
-    const filename = `resume_${Date.now()}_v${nextVersion}.pdf`;
-    const pdfPath = path.join(resumesDir, filename);
-
-    // Generate styled ATS-friendly PDF
-    await generateAtsResumePdf(pdfPath, resumeData, nextVersion);
+    // Generate styled ATS-friendly PDF in memory and persist to Cloudinary (or local dev fallback)
+    const filenameBase = `resume_${Date.now()}_v${nextVersion}`;
+    const pdfBuffer = await generateAtsResumeBuffer(resumeData, nextVersion);
+    const { pdfUrl, pdfPublicId, pdfPath } = await storeResumePdf(pdfBuffer, filenameBase);
 
     // Save Resume to MongoDB
     const userId = req.user?._id || '65f000000000000000000001';
@@ -232,6 +317,8 @@ router.post('/confirm-payment', async (req, res) => {
         themeColor: resumeData.themeColor || '#2563EB',
         fontFamily: resumeData.fontFamily || 'Helvetica',
         pdfPath,
+        pdfUrl,
+        pdfPublicId,
         version: nextVersion,
         isDefault: true,
         paymentId: payment_id || `pay_${Date.now()}`,
@@ -260,6 +347,7 @@ router.post('/confirm-payment', async (req, res) => {
 
     // Reset OTP session once used
     verifiedSessions.delete(sessionKey);
+    await Otp.deleteMany({ email: recipientEmail, purpose: 'resume' }).catch(() => {});
 
     res.json({
       message: 'Payment verified and ATS Resume generated successfully!',
@@ -290,11 +378,44 @@ router.get('/download/:id', async (req, res) => {
       resume = await Resume.findById(id);
     } catch (e) {}
 
+    // 1. Primary: Fetch stored PDF directly from Cloudinary cloud URL
+    if (resume && resume.pdfUrl) {
+      try {
+        const cloudResp = await axios.get(resume.pdfUrl, {
+          responseType: 'arraybuffer',
+          timeout: 15000,
+        });
+        return sendPdfBuffer(res, Buffer.from(cloudResp.data), resume.version || 1);
+      } catch (cloudErr) {
+        console.warn('Cloud download fallback triggered:', cloudErr.message);
+      }
+    }
+
+    // 2. Local filesystem fallback (dev / pre-cloud records still on disk)
     if (resume && resume.pdfPath && fs.existsSync(resume.pdfPath)) {
       return res.download(resume.pdfPath, `Resume_v${resume.version || 1}.pdf`);
     }
 
-    // Fallback: check resumes directory for latest file
+    // 3. MongoDB regeneration fallback for older records missing on ephemeral Render disk
+    if (resume && resume.personalDetails && resume.personalDetails.fullName) {
+      const regeneratedBuffer = await generateAtsResumeBuffer(resume, resume.version || 1);
+      if (isCloudinaryConfigured()) {
+        try {
+          const uploaded = await uploadPdfBuffer(
+            regeneratedBuffer,
+            `resume_${resume._id}_v${resume.version || 1}`
+          );
+          resume.pdfUrl = uploaded.secureUrl;
+          resume.pdfPublicId = uploaded.publicId;
+          await resume.save();
+        } catch (backfillErr) {
+          console.warn('Cloud backfill notice:', backfillErr.message);
+        }
+      }
+      return sendPdfBuffer(res, regeneratedBuffer, resume.version || 1);
+    }
+
+    // 4. Legacy fallback: check local resumes directory for latest file if present
     const resumesDir = path.join(__dirname, '..', 'resumes');
     if (fs.existsSync(resumesDir)) {
       const files = fs.readdirSync(resumesDir).filter(f => f.endsWith('.pdf'));
@@ -314,10 +435,12 @@ router.get('/download/:id', async (req, res) => {
 // 6ï¸âƒ£ Get resume history and versions
 router.get('/history', async (req, res) => {
   try {
-    const email = req.query.email || req.user?.email || process.env.SMTP_USER || 'student@internarea.com';
+    const rawEmail = String(req.query.email || req.user?.email || '').trim();
+    const email = rawEmail.toLowerCase();
+    if (!email) return res.json([]);
     let resumes = [];
     try {
-      resumes = await Resume.find({ userEmail: email }).sort({ version: -1 });
+      resumes = await Resume.find({ userEmail: { $in: [email, rawEmail] } }).sort({ version: -1 });
     } catch (e) {
       console.warn('history fetch error:', e.message);
     }
@@ -346,13 +469,15 @@ router.put('/set-default/:id', async (req, res) => {
   }
 });
 
-// Helper function to build PDF via PDFKit
-function generateAtsResumePdf(outputPath, data, version) {
+// Helper function to build PDF via PDFKit into an in-memory Buffer
+function generateAtsResumeBuffer(data, version) {
   return new Promise((resolve, reject) => {
     try {
       const doc = new PDFDocument({ margin: 40 });
-      const stream = fs.createWriteStream(outputPath);
-      doc.pipe(stream);
+      const chunks = [];
+      doc.on('data', (chunk) => chunks.push(chunk));
+      doc.on('end', () => resolve(Buffer.concat(chunks)));
+      doc.on('error', reject);
 
       const p = data.personalDetails || {};
       const primaryColor = data.themeColor || '#2563EB';
@@ -494,8 +619,6 @@ function generateAtsResumePdf(outputPath, data, version) {
       doc.font(regularFont).fontSize(8).fillColor('#9CA3AF').text(`InternArea ATS Resume | Version ${version || 1} | Default for Applications`, { align: 'center' });
 
       doc.end();
-      stream.on('finish', resolve);
-      stream.on('error', reject);
     } catch (err) {
       reject(err);
     }
