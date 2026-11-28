@@ -132,8 +132,9 @@ router.post('/request-otp', async (req, res) => {
 
     const otpDoc = await generateOtp(userId, recipientEmail, 'resume');
 
+    let mailResult;
     try {
-      await sendOtp(recipientEmail, otpDoc.otp);
+      mailResult = await sendOtp(recipientEmail, otpDoc.otp);
     } catch (mailErr) {
       await Otp.deleteOne({ _id: otpDoc._id }).catch(() => {});
       console.error(`[RESUME OTP] Email delivery failed for ${recipientEmail}:`, mailErr.message);
@@ -142,8 +143,12 @@ router.post('/request-otp', async (req, res) => {
       });
     }
 
+    const message = mailResult?.redirectedForDev
+      ? `OTP sent to development test inbox (${mailResult.deliveredTo}) for ${recipientEmail}. Please check your email.`
+      : `OTP sent to ${recipientEmail}. Please check your email.`;
+
     return res.json({
-      message: `OTP sent to ${recipientEmail}. Please check your email.`,
+      message,
       email: recipientEmail,
     });
   } catch (err) {

@@ -52,7 +52,10 @@ export default function ResumeBuilder() {
   const [otpSent, setOtpSent] = useState(false);
   const [otp, setOtp] = useState('');
   const [otpVerified, setOtpVerified] = useState(false);
-  const [isVerifying, setIsVerifying] = useState(false);
+  const [isSendingOtp, setIsSendingOtp] = useState(false);
+  const [isVerifyingOtp, setIsVerifyingOtp] = useState(false);
+  const [otpError, setOtpError] = useState('');
+  const [otpSuccess, setOtpSuccess] = useState('');
   const [isPaying, setIsPaying] = useState(false);
   const [generatedResume, setGeneratedResume] = useState<any>(null);
 
@@ -80,44 +83,57 @@ export default function ResumeBuilder() {
   };
 
   const handleRequestOtp = async () => {
+    setOtpError('');
+    setOtpSuccess('');
     if (!personalDetails.fullName.trim() || !personalDetails.email.trim()) {
-      alert('Please enter your Full Name and Email.');
+      setOtpError('Please enter your Full Name and Email.');
       return;
     }
+    setIsSendingOtp(true);
     try {
-      setIsVerifying(true);
-      const res = await axios.post(`${API}/resume/request-otp`, {
-        email: personalDetails.email,
-        personalDetails
-      });
+      const res = await axios.post(
+        `${API}/resume/request-otp`,
+        {
+          email: personalDetails.email,
+          personalDetails
+        },
+        { timeout: 20000 }
+      );
       setOtpSent(true);
-      alert(res.data.message || 'OTP sent to your email.');
+      setOtpSuccess(res.data.message || 'OTP sent to your email.');
     } catch (err: any) {
-      alert(err.response?.data?.error || 'Failed to send OTP.');
+      setOtpSent(false);
+      setOtpError(err.response?.data?.error || 'Failed to send OTP. Please try again.');
     } finally {
-      setIsVerifying(false);
+      setIsSendingOtp(false);
     }
   };
 
   const handleVerifyOtp = async () => {
+    setOtpError('');
+    setOtpSuccess('');
     if (!otp.trim()) {
-      alert('Please enter the OTP.');
+      setOtpError('Please enter the 6-digit OTP.');
       return;
     }
+    setIsVerifyingOtp(true);
     try {
-      setIsVerifying(true);
-      const res = await axios.post(`${API}/resume/verify-otp`, {
-        email: personalDetails.email,
-        otp: otp.trim()
-      });
+      const res = await axios.post(
+        `${API}/resume/verify-otp`,
+        {
+          email: personalDetails.email,
+          otp: otp.trim()
+        },
+        { timeout: 15000 }
+      );
       if (res.data.verified) {
         setOtpVerified(true);
-        alert(t('otpVerifiedSuccess'));
+        setOtpSuccess(t('otpVerifiedSuccess'));
       }
     } catch (err: any) {
-      alert(err.response?.data?.error || t('errorInvalidOtp'));
+      setOtpError(err.response?.data?.error || t('errorInvalidOtp'));
     } finally {
-      setIsVerifying(false);
+      setIsVerifyingOtp(false);
     }
   };
 
@@ -657,13 +673,24 @@ export default function ResumeBuilder() {
 
               <div className="flex items-center gap-2">
                 <button
-                  disabled={isVerifying || otpVerified}
+                  disabled={isSendingOtp || otpVerified}
                   onClick={handleRequestOtp}
-                  className={`text-xs font-semibold px-4 py-2 rounded transition ${otpVerified ? 'bg-gray-100 text-gray-400' : 'bg-blue-600 text-white hover:bg-blue-700'}`}
+                  className={`text-xs font-semibold px-4 py-2 rounded transition ${otpVerified ? 'bg-gray-100 text-gray-400' : isSendingOtp ? 'bg-blue-400 text-white cursor-wait' : 'bg-blue-600 text-white hover:bg-blue-700'}`}
                 >
-                  {isVerifying ? 'Sending...' : otpSent ? 'Resend OTP' : t('sendOtp')}
+                  {isSendingOtp ? 'Sending...' : otpSent ? 'Resend OTP' : t('sendOtp')}
                 </button>
               </div>
+
+              {otpError && (
+                <div className="mt-3 p-2.5 rounded border border-red-200 bg-red-50 text-xs text-red-700">
+                  {otpError}
+                </div>
+              )}
+              {otpSuccess && (
+                <div className="mt-3 p-2.5 rounded border border-green-200 bg-green-50 text-xs text-green-800">
+                  {otpSuccess}
+                </div>
+              )}
 
               {otpSent && !otpVerified && (
                 <div className="mt-4 pt-3 border-t border-gray-100 flex flex-wrap items-center gap-2">
@@ -677,10 +704,10 @@ export default function ResumeBuilder() {
                   />
                   <button
                     onClick={handleVerifyOtp}
-                    disabled={isVerifying}
+                    disabled={isVerifyingOtp}
                     className="bg-green-600 text-white text-xs font-bold px-4 py-2 rounded hover:bg-green-700"
                   >
-                    {isVerifying ? 'Verifying...' : 'Verify OTP'}
+                    {isVerifyingOtp ? 'Verifying...' : 'Verify OTP'}
                   </button>
                 </div>
               )}
